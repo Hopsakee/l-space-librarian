@@ -23,9 +23,12 @@ Three-way collection handling (ISC-3.2) — a book is classified by its collecti
     NEVER appears as a candidate (candidates filter `consumed=0`) while "what do I
     already know" becomes queryable.
 
-  * KNOWN-IGNORED ('Your library', 'pBook', 'eBook', 'aBook')  → format/ownership
+  * KNOWN-OWNED ('Your library', 'pBook', 'eBook', 'aBook')  → format/ownership
     facets with no reading-intent signal. A book ONLY in these (owned, not read,
-    not to-read) is not ingested — ownership alone is not a reason to recommend.
+    not to-read) is NOT put in `items` — ownership alone is not a reason to
+    recommend. It goes to the side table `lt_owned`, which only the app's
+    "Toevoegen" search reads, so he can still pick it himself (2026-11-28).
+    A book with no collection at all is ignored.
 
   * ANYTHING ELSE  → LOGGED to stderr (never silently dropped), so a missing
     "not finished" category (the negative signal that does NOT exist in the
@@ -69,8 +72,8 @@ EXPORT_GLOB = "librarything_Hopsakee_*.json"
 KNOWN_CANDIDATE = {"To read", "Wishlist"}
 KNOWN_READING = {"Currently reading"}
 KNOWN_READ = {"Read", "Read but unowned"}
-KNOWN_IGNORED = {"Your library", "pBook", "eBook", "aBook"}
-KNOWN = KNOWN_CANDIDATE | KNOWN_READING | KNOWN_READ | KNOWN_IGNORED
+KNOWN_OWNED = {"Your library", "pBook", "eBook", "aBook"}
+KNOWN = KNOWN_CANDIDATE | KNOWN_READING | KNOWN_READ | KNOWN_OWNED
 
 # Stars → quality tier (interview round 1; half-stars exist in the export: 3.5, 4.5).
 #   4.5-5 → s | 4 → a | 3-3.5 → b | 2-2.5 → c | ≤1.5 → d
@@ -123,7 +126,7 @@ def newest_export(explicit: str = "") -> Path:
 
 
 def classify(collections: list[str]) -> str:
-    """Classify a record by its collections: 'read' | 'reading' | 'candidate' | 'ignored'.
+    """Classify a record by its collections: 'read' | 'reading' | 'candidate' | 'owned' | 'ignored'.
 
     READ wins over READING and CANDIDATE; READING wins over CANDIDATE. (A book in both To-read and Read is a re-read →
     treated as read, dropped as a candidate — ISC accepted, documented)."""
@@ -134,6 +137,8 @@ def classify(collections: list[str]) -> str:
         return "reading"
     if cols & KNOWN_CANDIDATE:
         return "candidate"
+    if cols & KNOWN_OWNED:
+        return "owned"
     return "ignored"
 
 
@@ -199,6 +204,15 @@ def upsert_item(conn, row: dict, *, consumed: int, consumed_at_val: str | None) 
                extra_cols=("consumed", "consumed_at"))
 
 
+def upsert_owned(conn, row: dict) -> None:
+    """Idempotent upsert of an owned-only book into `lt_owned` (not `items`)."""
+    cols = cl.LT_OWNED_COLS
+    conn.execute(
+        f"INSERT INTO lt_owned ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+        f"ON CONFLICT(id) DO UPDATE SET {', '.join(f'{c}=excluded.{c}' for c in cols[1:])}",
+        [row[c] for c in cols])
+
+
 def start_reading(conn, item_id: str) -> None:
     """A book he is reading is on the consume list as `doing`. Not on the list yet:
     add it for this quarter. On it as `todo`: start it. Anything else (already
@@ -241,7 +255,7 @@ def main(
     conn = connect(db or None)
     init_schema(conn)
 
-    candidates = reading = read = ignored = rated = 0
+    candidates = reading = read = owned = ignored = rated = 0
     unknown: dict[str, int] = {}
 
     for rec in data.values():
@@ -254,6 +268,11 @@ def main(
                 unknown[c] = unknown.get(c, 0) + 1
 
         kind = classify(cols)
+        if kind == "owned":
+            if not dry_run:
+                upsert_owned(conn, row_from_record(rec, kind))
+            owned += 1
+            continue
         if kind == "ignored":
             ignored += 1
             continue
@@ -288,7 +307,7 @@ def main(
     conn.close()
 
     print(f"librarything export={path.name} candidates={candidates} reading={reading} read={read} "
-          f"ignored={ignored} rated={rated} dry_run={dry_run}")
+          f"owned={owned} ignored={ignored} rated={rated} dry_run={dry_run}")
     print(f"items total now {total}; ratings(rater='ik') now {ik}")
     if unknown:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(unknown.items()))
