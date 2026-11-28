@@ -128,6 +128,21 @@ FROM items;
 # the app writes a request here and the box's `catalogue-refresh` job (every
 # minute, _CONSUME_LIST/Tools/CatalogueRefresh.py) claims it, fetches the
 # playlist and recent Reader saves, and writes the result back.
+# Books he owns but has not marked To read / Read / Currently reading (LibraryThing
+# 'Your library', 'pBook', ...). Kept OUT of `items` on purpose: every candidate
+# query (advice, topic tags, BM25) takes `items` with consumed=0, and owning a book
+# is no reason to recommend it. The add search reads this table too, because
+# owning it is exactly why he may pick it himself (Jelle, 2026-11-28, Moby Dick).
+# Same columns as the ingest-owned part of `items`, so `add_book` copies a row over.
+LT_OWNED_COLS = ("id", "source", "title", "author", "url", "source_url", "site_name",
+                 "summary", "item_type", "word_count", "location", "added_at", "ingested_at")
+LT_OWNED_DDL = f"""
+CREATE TABLE IF NOT EXISTS lt_owned (
+    {", ".join(c + (" TEXT PRIMARY KEY" if c == "id" else " INTEGER" if c == "word_count" else " TEXT")
+               for c in LT_OWNED_COLS)}
+);
+"""
+
 REFRESH_DDL = """
 CREATE TABLE IF NOT EXISTS catalogue_refresh (
     id           INTEGER PRIMARY KEY,
@@ -163,6 +178,7 @@ def init_consume_schema(conn: sqlite3.Connection) -> None:
     conn.execute(ITEM_MEDIA_DDL)
     conn.execute(CONSUME_ITEMS_DDL)
     conn.execute(REFRESH_DDL)
+    conn.execute(LT_OWNED_DDL)
     _rebuild_if_old(conn)
     _add_columns(conn)
     for ddl in CONSUME_INDEXES_DDL:
@@ -404,23 +420,35 @@ def set_pages_total(conn, iid: int, pages: int | None) -> None:
 
 
 def search_books(conn, text: str, limit: int = 15) -> list[sqlite3.Row]:
-    """Books he owns (LibraryThing, ToRead) whose title or author contains `text`,
-    not already open on the list. Unread first."""
+    """Books he owns (LibraryThing, ToRead, and owned-only LibraryThing books in
+    `lt_owned`) whose title or author contains `text`, not already open on the
+    list. Unread first."""
     like = f"%{text.strip()}%"
     return conn.execute(
-        "SELECT i.id, i.title, i.author, i.source, i.consumed, m.pages FROM items i "
-        "JOIN item_media m ON m.item_id = i.id "
-        "WHERE m.media = 'book' AND (i.title LIKE :t OR i.author LIKE :t) "
-        "AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%') "
-        "AND i.id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL "
-        "                 AND status IN ('todo','doing')) "
-        "ORDER BY i.consumed, i.title LIMIT :n", {"t": like, "n": limit}).fetchall()
+        "SELECT * FROM ("
+        " SELECT i.id, i.title, i.author, i.source, i.consumed, m.pages FROM items i"
+        " JOIN item_media m ON m.item_id = i.id"
+        " WHERE m.media = 'book' AND (i.title LIKE :t OR i.author LIKE :t)"
+        " AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%')"
+        " UNION ALL"
+        " SELECT o.id, o.title, o.author, o.source, 0,"
+        f" CAST(round(o.word_count * 1.0 / {WORDS_PER_PAGE}) AS INTEGER) FROM lt_owned o"
+        " WHERE (o.title LIKE :t OR o.author LIKE :t)"
+        " AND o.id NOT IN (SELECT id FROM items))"
+        " WHERE id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL"
+        "                  AND status IN ('todo','doing'))"
+        " ORDER BY consumed, title LIMIT :n", {"t": like, "n": limit}).fetchall()
 
 
 def add_book(conn, item_id: str, quarter: str) -> int:
     """Put a book he owns on the list for `quarter`, by hand: the one thing the
     app may add (Jelle, 2026-10-24: books he picks himself). A book that was on
-    the list before comes back to todo on this quarter instead of a second row."""
+    the list before comes back to todo on this quarter instead of a second row.
+    An owned-only book (`lt_owned`) enters `items` now, as an unread book; once on
+    the list, advice never offers it (it skips anything on consume_items)."""
+    cols = ", ".join(LT_OWNED_COLS)
+    conn.execute(f"INSERT INTO items ({cols}) SELECT {cols} FROM lt_owned "
+                 "WHERE id = ? AND id NOT IN (SELECT id FROM items)", (item_id,))
     item = conn.execute(
         "SELECT i.*, m.pages FROM items i JOIN item_media m ON m.item_id = i.id "
         "WHERE i.id = ? AND m.media = 'book'", (item_id,)).fetchone()

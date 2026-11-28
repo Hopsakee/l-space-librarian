@@ -129,7 +129,7 @@ def test_currently_reading_goes_on_the_list_as_doing(conn):
     assert classify(["Your library", "pBook", "Currently reading"]) == "reading"
     assert classify(["Currently reading", "To read"]) == "reading"
     assert classify(["Currently reading", "Read"]) == "read"
-    assert classify(["Your library", "pBook"]) == "ignored"
+    assert classify(["Your library", "pBook"]) == "owned"
     start_reading(conn, "lt-1")
     row = conn.execute("SELECT * FROM consume_items WHERE item_id = 'lt-1'").fetchone()
     assert (row["media_type"], row["status"], row["pages_total"]) == ("book", "doing", 300)
@@ -159,3 +159,34 @@ def test_toread_tree_follows_the_folders(db):
     q4 = tree["dirs"]["Projecten"]["dirs"]["2026-Q4"]
     assert sorted(f["id"] for f in q4["files"]) == ["b", "c"]
     assert "d" not in [f["id"] for f in tree["files"]] + [f["id"] for f in q4["files"]]
+
+
+def test_owned_book_is_searchable_but_never_a_candidate(conn):
+    """A book only in 'Your library' (no To read / Read) is found by the add
+    search but stays out of `items`, so advice, tagging and BM25 never see it;
+    adding it by hand puts it in `items` and on the list (Jelle, 2026-11-28)."""
+    from consume_selection.librarything import classify, row_from_record, upsert_owned
+    rec = {"books_id": "9", "title": "Moby Dick", "primaryauthor": "Melville, Herman",
+           "workcode": "123", "pages": "600", "collections": ["Your library", "pBook"]}
+    assert classify(rec["collections"]) == "owned"
+    upsert_owned(conn, row_from_record(rec, "owned"))
+    upsert_owned(conn, row_from_record(rec, "owned"))  # idempotent
+    assert conn.execute("SELECT COUNT(*) FROM items WHERE id = 'lt-9'").fetchone()[0] == 0
+    hits = cl.search_books(conn, "melville")
+    assert [(h["id"], h["pages"], h["consumed"]) for h in hits] == [("lt-9", 600, 0)]
+    iid = cl.add_book(conn, "lt-9", "2026-Q4")
+    item = conn.execute("SELECT source, consumed FROM items WHERE id = 'lt-9'").fetchone()
+    assert tuple(item) == ("librarything", 0)
+    assert cl.get(conn, iid)["pages_total"] == 600
+    assert cl.search_books(conn, "melville") == []  # open on the list now
+
+
+def test_owned_book_already_in_items_is_not_listed_twice(conn):
+    from consume_selection.librarything import row_from_record, upsert_owned
+    upsert_owned(conn, row_from_record({"books_id": "1", "title": "Title lt-1"}, "owned"))
+    assert [h["id"] for h in cl.search_books(conn, "Title lt-1")] == ["lt-1"]
+
+
+def test_no_collection_at_all_is_still_ignored():
+    from consume_selection.librarything import classify
+    assert classify([]) == "ignored"
