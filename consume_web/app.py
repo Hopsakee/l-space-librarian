@@ -37,13 +37,11 @@ from consume_selection import consume_list as cl
 from consume_selection.db import connect, db_path, init_schema
 
 MEDIA_LABEL = {"book": "Boeken", "article": "Artikelen", "watch": "Kijken", "listen": "Luisteren",
-               "work": "Werk"}
+               "work": "Werk", "hoggle": "Hoggle"}
 DAYS = ("ma", "di", "wo", "do", "vr", "za", "zo")
 MONTHS = ("jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec")
 STATUS_LABEL = {"todo": "Te doen", "doing": "Bezig", "done": "Klaar"}
-# "add" is not a status: it is the page with the search and add forms, so a
-# search lands at the top instead of below the whole list (Jelle, 2026-11-28).
-SHOW_LABEL = {"open": "Open", "done": "Klaar", "dropped": "Gevallen", "add": "Toevoegen"}
+SHOW_LABEL = {"open": "Open", "done": "Klaar", "dropped": "Gevallen"}
 
 CSS = """
 :root { --fg:#000; --bg:#fff; --line:#000; --soft:#444; --on-fg:#fff; }
@@ -406,7 +404,6 @@ def find_books(zoek: str, results, q: str) -> list:
            Form(Input(name="zoek", value=zoek, placeholder="titel of auteur", type="search",
                       aria_label="zoek een boek"),
                 Input(type="hidden", name="m", value="book"),
-                Input(type="hidden", name="show", value="add"),
                 Button("Zoek"), method="get", action="/", cls="find")]
     if zoek and not results:
         out.append(P("Geen boek gevonden in LibraryThing of ToRead.", cls="meta"))
@@ -471,7 +468,6 @@ def find_items(m: str, zoek: str, results, q: str, st: dict | None = None) -> li
            Form(Input(name="zoek", value=zoek, placeholder="titel, kanaal of auteur", type="search",
                       aria_label=title.lower()),
                 Input(type="hidden", name="m", value=m), Input(type="hidden", name="q", value=q),
-                Input(type="hidden", name="show", value="add"),
                 Button("Zoek"), method="post" if st else "get", action="/find" if st else "/",
                 cls="find")]
     if st:
@@ -518,26 +514,24 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
           oor: int = 0):
     now = cl.current_quarter()
     q = q if len(q) == 7 and q[4:6] == "-Q" else now
-    m = m if m in cl.MEDIA else "listen"
+    m = m if m in cl.TABS else "listen"
     show = show if show in SHOW_LABEL else "open"
     oor = 1 if oor and m == "article" else 0
-    add = show == "add"
-    status = "open" if add else show   # the tab counts on the add page are the open ones
     back = _qs(q=q, m=m, show=show, oor=oor or None)
     with closing(db()) as conn:
-        items = [] if add else cl.list_items(conn, q, m, status, by_ear=bool(oor))
-        n_ear = (len(cl.list_items(conn, q, m, status, by_ear=True)) if m == "article" else 0)
-        n = cl.counts(conn, q, status)
+        items = cl.list_items(conn, q, m, show, by_ear=bool(oor))
+        n_ear = (len(cl.list_items(conn, q, m, show, by_ear=True)) if m == "article" else 0)
+        n = cl.counts(conn, q, show)
         w = cl.wip(conn)
         stale = cl.stale_open(conn, q, m, by_ear=bool(oor)) if show == "open" and q == now else []
         found = []
-        if zoek.strip() and add:
+        if zoek.strip() and show == "open":
             found = (cl.search_books(conn, zoek) if m == "book" else
                      cl.search_items(conn, m, zoek) if m in cl.HAND_MEDIA else [])
-        st = cl.refresh_state(conn) if m in REFRESHABLE and add else None
+        st = cl.refresh_state(conn) if m in REFRESHABLE and show == "open" else None
         gone = cl.get(conn, weg) if weg else None
         gone = gone if gone and gone["status"] == "dropped" else None
-        files = cl.toread_files(conn) if m == "work" and add else []
+        files = cl.toread_files(conn) if m == "work" and show == "open" else []
 
     wip_txt = (f"Open: {w['open']} ({w['this_quarter']} dit kwartaal, "
                f"{w['open'] - w['this_quarter']} uit eerdere) · grens {w['cap']} "
@@ -553,11 +547,11 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
                    *([A("nu", href="/?" + _qs(m=m, show=show))] if q != now else []),
                    A(f"{cl.shift_quarter(q, 1)} →", href="/?" + _qs(q=cl.shift_quarter(q, 1), m=m, show=show)))),
         Nav(*[A(f"{MEDIA_LABEL[k]} ({n[k]})", href="/?" + _qs(q=q, m=k, show=show),
-                cls="on" if k == m else "") for k in cl.MEDIA]),
+                cls="on" if k == m else "") for k in cl.TABS]),
         Nav(*[A(lbl, href="/?" + _qs(q=q, m=m, show=k), cls="on" if k == show else "")
               for k, lbl in SHOW_LABEL.items()]),
     ]
-    if m == "article" and not add:
+    if m == "article":
         # On the bike he wants only what works by ear (Jelle, 2026-11-18).
         body.append(Nav(A("Alles", href="/?" + _qs(q=q, m=m, show=show), cls="" if oor else "on"),
                         A(f"🎧 Voorlezen ({n_ear})", href="/?" + _qs(q=q, m=m, show=show, oor=1),
@@ -569,17 +563,16 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
                       cls="wip over" if over else "wip"))
     if gone:
         body.append(made_way(gone, back))
-    if not add:
-        body += [card(r, back) for r in items] or [P("Niets hier.", cls="empty")]
+    body += [card(r, back) for r in items] or [P("Niets hier.", cls="empty")]
     if stale:
         body.append(H2(f"Open uit eerdere kwartalen ({len(stale)})", cls="section"))
         body.append(P("Meenemen naar dit kwartaal, of laten vallen.", cls="meta"))
         body += [card(r, back, stale=q) for r in stale]
-    if m == "book" and add:
+    if m == "book" and show == "open":
         body += find_books(zoek, found, q)
-    if m in cl.HAND_MEDIA and add:
+    if m in cl.HAND_MEDIA and show == "open":
         body += find_items(m, zoek, found, q, st)
-    if m == "work" and add:
+    if m == "work" and show == "open":
         body += add_work_form(files)
     return Title(f"Consumelijst {q}"), Main(*body)
 
@@ -652,7 +645,7 @@ def post_find(m: str, q: str = "", zoek: str = "", force: str = ""):
     if m in REFRESHABLE:
         with closing(db()) as conn:
             cl.request_refresh(conn, force=bool(force))
-    return RedirectResponse(f"/?{_qs(q=q, m=m, show='add', zoek=zoek.strip())}", status_code=303)
+    return RedirectResponse(f"/?{_qs(q=q, m=m, zoek=zoek.strip())}#find", status_code=303)
 
 
 @app.post("/item/add")
