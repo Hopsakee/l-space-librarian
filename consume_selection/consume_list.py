@@ -27,6 +27,24 @@ import json
 import sqlite3
 
 MEDIA = ("book", "article", "watch", "listen", "work")
+# A tab is a medium, plus one that is not a medium: "hoggle" holds the documents
+# Hoggle wrote for him to read (plans, reports; `source = 'hoggle'`). They are
+# articles in the table, but they are project reading, not something he collected,
+# so they get their own tab and stay outside the cap (Jelle, 2026-11-28).
+TABS = MEDIA + ("hoggle",)
+_IS_HOGGLE = "(media_type = 'article' AND coalesce(source, '') = 'hoggle')"
+_CAPPED = f"media_type NOT IN ('book','work') AND NOT {_IS_HOGGLE}"
+
+
+def _tab_where(tab: str) -> str:
+    """The SQL condition for one tab. Only ever called with a value from TABS."""
+    if tab not in TABS:
+        raise ValueError(f"tab must be one of {TABS}, not {tab!r}")
+    if tab == "hoggle":
+        return _IS_HOGGLE
+    if tab == "article":
+        return f"(media_type = 'article' AND NOT {_IS_HOGGLE})"
+    return f"media_type = '{tab}'"
 # Media he reads in sessions, with a bookmark: pages_total / page_current.
 PAGED = ("book", "work")
 STAGES = ("skim", "consume", "highlight", "visualise")
@@ -128,21 +146,6 @@ FROM items;
 # the app writes a request here and the box's `catalogue-refresh` job (every
 # minute, _CONSUME_LIST/Tools/CatalogueRefresh.py) claims it, fetches the
 # playlist and recent Reader saves, and writes the result back.
-# Books he owns but has not marked To read / Read / Currently reading (LibraryThing
-# 'Your library', 'pBook', ...). Kept OUT of `items` on purpose: every candidate
-# query (advice, topic tags, BM25) takes `items` with consumed=0, and owning a book
-# is no reason to recommend it. The add search reads this table too, because
-# owning it is exactly why he may pick it himself (Jelle, 2026-11-28, Moby Dick).
-# Same columns as the ingest-owned part of `items`, so `add_book` copies a row over.
-LT_OWNED_COLS = ("id", "source", "title", "author", "url", "source_url", "site_name",
-                 "summary", "item_type", "word_count", "location", "added_at", "ingested_at")
-LT_OWNED_DDL = f"""
-CREATE TABLE IF NOT EXISTS lt_owned (
-    {", ".join(c + (" TEXT PRIMARY KEY" if c == "id" else " INTEGER" if c == "word_count" else " TEXT")
-               for c in LT_OWNED_COLS)}
-);
-"""
-
 REFRESH_DDL = """
 CREATE TABLE IF NOT EXISTS catalogue_refresh (
     id           INTEGER PRIMARY KEY,
@@ -178,7 +181,6 @@ def init_consume_schema(conn: sqlite3.Connection) -> None:
     conn.execute(ITEM_MEDIA_DDL)
     conn.execute(CONSUME_ITEMS_DDL)
     conn.execute(REFRESH_DDL)
-    conn.execute(LT_OWNED_DDL)
     _rebuild_if_old(conn)
     _add_columns(conn)
     for ddl in CONSUME_INDEXES_DDL:
@@ -258,20 +260,21 @@ def list_items(conn, quarter: str, media: str, show: str = "open",
         return conn.execute(f"SELECT * FROM consume_items WHERE media_type = 'work' "
                             f"AND status IN ({marks}) ORDER BY deadline, id", statuses).fetchall()
     ear = "AND by_ear = 1 " if by_ear else ""
-    sql = (f"SELECT * FROM consume_items WHERE media_type = ? AND status IN ({marks}) "
+    sql = (f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND status IN ({marks}) "
            f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) {ear}{_ORDER}")
-    return conn.execute(sql, (media, *statuses, quarter)).fetchall()
+    return conn.execute(sql, (*statuses, quarter)).fetchall()
 
 
 def counts(conn, quarter: str, show: str = "open") -> dict[str, int]:
-    """Items per medium for one quarter, for the tab labels."""
+    """Items per tab for one quarter, for the tab labels."""
     statuses = {"open": ("todo", "doing"), "done": ("done",), "dropped": ("dropped",)}[show]
     marks = ",".join("?" * len(statuses))
     rows = conn.execute(
-        f"SELECT media_type, count(*) FROM consume_items WHERE status IN ({marks}) "
-        f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) GROUP BY media_type",
+        f"SELECT CASE WHEN {_IS_HOGGLE} THEN 'hoggle' ELSE media_type END AS tab, count(*) "
+        f"FROM consume_items WHERE status IN ({marks}) "
+        f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) GROUP BY tab",
         (*statuses, quarter)).fetchall()
-    out = dict.fromkeys(MEDIA, 0)
+    out = dict.fromkeys(TABS, 0)
     out.update({m: n for m, n in rows})
     out["work"] = conn.execute(f"SELECT count(*) FROM consume_items WHERE media_type = 'work' "
                                f"AND status IN ({marks})", statuses).fetchone()[0]
@@ -285,18 +288,18 @@ def stale_open(conn, quarter: str, media: str, by_ear: bool = False) -> list[sql
         return []
     ear = "AND by_ear = 1 " if by_ear else ""
     return conn.execute(
-        f"SELECT * FROM consume_items WHERE media_type = :m AND status IN ('todo','doing') "
-        f"AND NOT {_IN_QUARTER} {ear}{_ORDER}", {"m": media, "q": quarter}).fetchall()
+        f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND status IN ('todo','doing') "
+        f"AND NOT {_IN_QUARTER} {ear}{_ORDER}", {"q": quarter}).fetchall()
 
 
 def wip(conn, today: _dt.date | None = None) -> dict:
     """Open items against the cap. A signal, not a gate. The cap counts every
-    open item except books and work; `this_quarter` says how many are on the
-    current quarter. Books are counted against their own BOOK_CAP; work reading
+    open item except books, work and Hoggle's documents; `this_quarter` says
+    how many are on the current quarter. Books are counted against their own BOOK_CAP; work reading
     by its deadlines (`work_late`, `work_soon`)."""
     today = today or _dt.date.today()
     cutoff = (today - _dt.timedelta(days=WIP_WINDOW_DAYS)).isoformat()
-    capped = "media_type NOT IN ('book','work')"
+    capped = _CAPPED
     open_ = f"status IN ('todo','doing') AND {capped}"
     n_open = conn.execute(f"SELECT count(*) FROM consume_items WHERE {open_}").fetchone()[0]
     done = conn.execute(
@@ -420,35 +423,23 @@ def set_pages_total(conn, iid: int, pages: int | None) -> None:
 
 
 def search_books(conn, text: str, limit: int = 15) -> list[sqlite3.Row]:
-    """Books he owns (LibraryThing, ToRead, and owned-only LibraryThing books in
-    `lt_owned`) whose title or author contains `text`, not already open on the
-    list. Unread first."""
+    """Books he owns (LibraryThing, ToRead) whose title or author contains `text`,
+    not already open on the list. Unread first."""
     like = f"%{text.strip()}%"
     return conn.execute(
-        "SELECT * FROM ("
-        " SELECT i.id, i.title, i.author, i.source, i.consumed, m.pages FROM items i"
-        " JOIN item_media m ON m.item_id = i.id"
-        " WHERE m.media = 'book' AND (i.title LIKE :t OR i.author LIKE :t)"
-        " AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%')"
-        " UNION ALL"
-        " SELECT o.id, o.title, o.author, o.source, 0,"
-        f" CAST(round(o.word_count * 1.0 / {WORDS_PER_PAGE}) AS INTEGER) FROM lt_owned o"
-        " WHERE (o.title LIKE :t OR o.author LIKE :t)"
-        " AND o.id NOT IN (SELECT id FROM items))"
-        " WHERE id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL"
-        "                  AND status IN ('todo','doing'))"
-        " ORDER BY consumed, title LIMIT :n", {"t": like, "n": limit}).fetchall()
+        "SELECT i.id, i.title, i.author, i.source, i.consumed, m.pages FROM items i "
+        "JOIN item_media m ON m.item_id = i.id "
+        "WHERE m.media = 'book' AND (i.title LIKE :t OR i.author LIKE :t) "
+        "AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%') "
+        "AND i.id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL "
+        "                 AND status IN ('todo','doing')) "
+        "ORDER BY i.consumed, i.title LIMIT :n", {"t": like, "n": limit}).fetchall()
 
 
 def add_book(conn, item_id: str, quarter: str) -> int:
     """Put a book he owns on the list for `quarter`, by hand: the one thing the
     app may add (Jelle, 2026-10-24: books he picks himself). A book that was on
-    the list before comes back to todo on this quarter instead of a second row.
-    An owned-only book (`lt_owned`) enters `items` now, as an unread book; once on
-    the list, advice never offers it (it skips anything on consume_items)."""
-    cols = ", ".join(LT_OWNED_COLS)
-    conn.execute(f"INSERT INTO items ({cols}) SELECT {cols} FROM lt_owned "
-                 "WHERE id = ? AND id NOT IN (SELECT id FROM items)", (item_id,))
+    the list before comes back to todo on this quarter instead of a second row."""
     item = conn.execute(
         "SELECT i.*, m.pages FROM items i JOIN item_media m ON m.item_id = i.id "
         "WHERE i.id = ? AND m.media = 'book'", (item_id,)).fetchone()
@@ -568,7 +559,7 @@ def make_room(conn, media: str, keep: int, title: str) -> sqlite3.Row | None:
         return None
     row = conn.execute(
         "SELECT * FROM consume_items WHERE status = 'todo' AND lane IS NOT NULL "
-        "AND media_type NOT IN ('book','work') AND id <> ? "
+        f"AND {_CAPPED} AND id <> ? "
         "ORDER BY media_type <> ?, date_added, id LIMIT 1", (keep, media)).fetchone()
     if row is None:
         return None
