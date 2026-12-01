@@ -27,24 +27,29 @@ import json
 import sqlite3
 
 MEDIA = ("book", "article", "watch", "listen", "work")
-# A tab is a medium, plus one that is not a medium: "hoggle" holds the documents
-# Hoggle wrote for him to read (plans, reports; `source = 'hoggle'`). They are
-# articles in the table, but they are project reading, not something he collected,
-# so they get their own tab and stay outside the cap (Jelle, 2026-11-28).
-TABS = MEDIA + ("hoggle",)
+# A tab is a medium, plus one that is not a medium: "prive", reading for his
+# private projects. It holds the documents Hoggle wrote for him to read (plans,
+# reports; `source = 'hoggle'`, Jelle 2026-11-28, then called the Hoggle tab) and
+# any non-work item with a deadline: reading he must have finished by a date
+# (Jelle, 2026-12-01). Werk is the same for work. Both stay outside the cap.
+# Reading without a real deadline (a learning set, a project's background) lands
+# in its own medium's tab instead, released on its scheduled date by the
+# Braincave `#cl` sync in the box.
+TABS = MEDIA + ("prive",)
 _IS_HOGGLE = "(media_type = 'article' AND coalesce(source, '') = 'hoggle')"
-_CAPPED = f"media_type NOT IN ('book','work') AND NOT {_IS_HOGGLE}"
+_IS_PRIVE = f"({_IS_HOGGLE} OR (media_type <> 'work' AND deadline IS NOT NULL))"
+_CAPPED = f"media_type NOT IN ('book','work') AND NOT {_IS_PRIVE}"
 
 
 def _tab_where(tab: str) -> str:
     """The SQL condition for one tab. Only ever called with a value from TABS."""
     if tab not in TABS:
         raise ValueError(f"tab must be one of {TABS}, not {tab!r}")
-    if tab == "hoggle":
-        return _IS_HOGGLE
-    if tab == "article":
-        return f"(media_type = 'article' AND NOT {_IS_HOGGLE})"
-    return f"media_type = '{tab}'"
+    if tab == "prive":
+        return _IS_PRIVE
+    if tab == "work":
+        return "media_type = 'work'"
+    return f"(media_type = '{tab}' AND NOT {_IS_PRIVE})"
 # Media he reads in sessions, with a bookmark: pages_total / page_current.
 PAGED = ("book", "work")
 STAGES = ("skim", "consume", "highlight", "visualise")
@@ -259,6 +264,14 @@ def list_items(conn, quarter: str, media: str, show: str = "open",
     if media == "work":
         return conn.execute(f"SELECT * FROM consume_items WHERE media_type = 'work' "
                             f"AND status IN ({marks}) ORDER BY deadline, id", statuses).fetchall()
+    if media == "prive":
+        # Deadline items, like work, regardless of quarter and soonest first;
+        # Hoggle's documents by quarter, after them.
+        return conn.execute(
+            f"SELECT * FROM consume_items WHERE {_IS_PRIVE} AND status IN ({marks}) "
+            f"AND (deadline IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?)) "
+            "ORDER BY deadline IS NULL, deadline, rang IS NULL, rang, date_added, id",
+            (*statuses, quarter)).fetchall()
     ear = "AND by_ear = 1 " if by_ear else ""
     sql = (f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND status IN ({marks}) "
            f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) {ear}{_ORDER}")
@@ -270,14 +283,17 @@ def counts(conn, quarter: str, show: str = "open") -> dict[str, int]:
     statuses = {"open": ("todo", "doing"), "done": ("done",), "dropped": ("dropped",)}[show]
     marks = ",".join("?" * len(statuses))
     rows = conn.execute(
-        f"SELECT CASE WHEN {_IS_HOGGLE} THEN 'hoggle' ELSE media_type END AS tab, count(*) "
-        f"FROM consume_items WHERE status IN ({marks}) "
+        f"SELECT CASE WHEN {_IS_PRIVE} THEN 'prive' ELSE media_type END AS tab, count(*) "
+        f"FROM consume_items WHERE status IN ({marks}) AND deadline IS NULL "
         f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) GROUP BY tab",
         (*statuses, quarter)).fetchall()
     out = dict.fromkeys(TABS, 0)
     out.update({m: n for m, n in rows})
     out["work"] = conn.execute(f"SELECT count(*) FROM consume_items WHERE media_type = 'work' "
                                f"AND status IN ({marks})", statuses).fetchone()[0]
+    out["prive"] += conn.execute(f"SELECT count(*) FROM consume_items WHERE media_type <> 'work' "
+                                 f"AND deadline IS NOT NULL AND status IN ({marks})",
+                                 statuses).fetchone()[0]
     return out
 
 
@@ -287,14 +303,15 @@ def stale_open(conn, quarter: str, media: str, by_ear: bool = False) -> list[sql
     if media == "work":
         return []
     ear = "AND by_ear = 1 " if by_ear else ""
+    # An item with a deadline runs on that date, not on quarters (work and prive).
     return conn.execute(
         f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND status IN ('todo','doing') "
-        f"AND NOT {_IN_QUARTER} {ear}{_ORDER}", {"q": quarter}).fetchall()
+        f"AND deadline IS NULL AND NOT {_IN_QUARTER} {ear}{_ORDER}", {"q": quarter}).fetchall()
 
 
 def wip(conn, today: _dt.date | None = None) -> dict:
     """Open items against the cap. A signal, not a gate. The cap counts every
-    open item except books, work and Hoggle's documents; `this_quarter` says
+    open item except books, work and the Prive tab (Hoggle's documents, deadline items); `this_quarter` says
     how many are on the current quarter. Books are counted against their own BOOK_CAP; work reading
     by its deadlines (`work_late`, `work_soon`)."""
     today = today or _dt.date.today()
@@ -661,6 +678,6 @@ def add_work(conn, title: str, deadline: str, pages: int | None = None, url: str
 
 def set_deadline(conn, iid: int, deadline: str) -> None:
     row = get(conn, iid)
-    if row is None or row["media_type"] != "work":
-        raise ValueError(f"geen werkdocument {iid}")
+    if row is None or (row["media_type"] != "work" and row["deadline"] is None):
+        raise ValueError(f"geen item met een deadline {iid}")
     _update(conn, iid, deadline=_date(deadline))
