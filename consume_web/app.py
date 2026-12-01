@@ -37,7 +37,7 @@ from consume_selection import consume_list as cl
 from consume_selection.db import connect, db_path, init_schema
 
 MEDIA_LABEL = {"book": "Boeken", "article": "Artikelen", "watch": "Kijken", "listen": "Luisteren",
-               "work": "Werk", "hoggle": "Hoggle"}
+               "work": "Werk", "prive": "Privé"}
 DAYS = ("ma", "di", "wo", "do", "vr", "za", "zo")
 MONTHS = ("jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec")
 STATUS_LABEL = {"todo": "Te doen", "doing": "Bezig", "done": "Klaar"}
@@ -268,7 +268,7 @@ def card(r, back: str, stale: str | None = None):
                                                            value="todo")), cls="row"))
         return Article(*parts, id=f"i{iid}")
     else:
-        if r["media_type"] == "work":
+        if r["deadline"]:
             parts.append(deadline_line(r))
         if r["media_type"] in cl.PAGED:
             parts += book_progress(r, back)
@@ -287,7 +287,7 @@ def card(r, back: str, stale: str | None = None):
     more = [] if work else [Div(Span("Diepte", cls="meta"), _post(iid, "stage", back, *[
                 Button(s, name="stage", value=s, cls="on" if r["stage"] == s else "")
                 for s in cl.STAGES]), cls="row")]
-    if work and r["status"] != "done":
+    if r["deadline"] and r["status"] != "done":
         # Done, a new deadline, or off the list: the three ways out of a deadline.
         parts.append(Div(_post(iid, "deadline", back,
                                Input(name="deadline", type="date", value=r["deadline"] or "",
@@ -514,6 +514,7 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
           oor: int = 0):
     now = cl.current_quarter()
     q = q if len(q) == 7 and q[4:6] == "-Q" else now
+    m = "prive" if m == "hoggle" else m  # the tab's name until 2026-12-01; old bookmarks
     m = m if m in cl.TABS else "listen"
     show = show if show in SHOW_LABEL else "open"
     oor = 1 if oor and m == "article" else 0
