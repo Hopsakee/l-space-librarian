@@ -421,7 +421,8 @@ def find_books(zoek: str, results, q: str) -> list:
 ADD_LABEL = {"article": ("Artikel toevoegen", "Geen artikel gevonden in Readwise, ToRead of Hopswiki."),
              "watch": ("Video toevoegen", "Geen video gevonden in Watch Later of Readwise."),
              "listen": ("Aflevering toevoegen", "Geen aflevering gevonden in je podcastfeeds of Snipd.")}
-SOURCE_LABEL = {"youtube-wl": "Watch Later", "youtube-course": "cursus", "podcast-opml": "podcastfeed",
+SOURCE_LABEL = {"youtube-wl": "Watch Later", "youtube-course": "cursus",
+                "youtube-link": "YouTube-link", "podcast-opml": "podcastfeed",
                 "readwise": "Readwise", "toread": "ToRead", "hopswiki": "Hopswiki"}
 DONE_LABEL = {"article": "gelezen", "watch": "gezien", "listen": "geluisterd"}
 
@@ -458,21 +459,31 @@ def refresh_line(st: dict, m: str, q: str, zoek: str) -> list:
     return out
 
 
-def find_items(m: str, zoek: str, results, q: str, st: dict | None = None) -> list:
+def find_items(m: str, zoek: str, results, q: str, st: dict | None = None,
+               vid: str | None = None, listed=None) -> list:
     """Add an article, video or podcast from the catalogue (Jelle, 2026-11-12).
     Over the cap, an item the advice chose makes way (see cl.make_room). For
     video and articles a search first asks the box to refresh the catalogue,
-    because what he adds is mostly what he just saved."""
+    because what he adds is mostly what he just saved. On Kijken a YouTube link
+    works too (2026-12-27): `vid` is its video, `listed` its row when on the list."""
     title, none = ADD_LABEL[m]
+    hint = "titel, kanaal of YouTube-link" if m == "watch" else "titel, kanaal of auteur"
     out = [H2(title, cls="section", id="find"),
-           Form(Input(name="zoek", value=zoek, placeholder="titel, kanaal of auteur", type="search",
+           Form(Input(name="zoek", value=zoek, placeholder=hint, type="search",
                       aria_label=title.lower()),
                 Input(type="hidden", name="m", value=m), Input(type="hidden", name="q", value=q),
                 Button("Zoek"), method="post" if st else "get", action="/find" if st else "/",
                 cls="find")]
     if st:
         out += refresh_line(st, m, q, zoek)
-    if zoek and not results:
+    if listed:
+        out.append(P(f"Staat al op je lijst: „{listed['title']}”.", cls="meta"))
+    elif vid and not results:
+        # Why a lookup failed is the box's to say, in the refresh line above.
+        busy = st["pending"] and not st["stuck"] and st["video_id"] == vid
+        out.append(P("Deze video wordt opgezocht op YouTube." if busy else
+                     "Deze video staat niet in de catalogus.", cls="meta"))
+    elif zoek and not results:
         out.append(P(none + (" Net bewaard? Wacht op het verversen." if st and st["pending"] else ""),
                      cls="meta"))
     elif results:
@@ -525,10 +536,16 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
         n = cl.counts(conn, q, show)
         w = cl.wip(conn)
         stale = cl.stale_open(conn, q, m, by_ear=bool(oor)) if show == "open" and q == now else []
-        found = []
+        found, vid, listed = [], None, None
         if zoek.strip() and show == "open":
-            found = (cl.search_books(conn, zoek) if m == "book" else
-                     cl.search_items(conn, m, zoek) if m in cl.HAND_MEDIA else [])
+            vid = cl.youtube_id(zoek) if m == "watch" else None
+            if vid:
+                listed = cl.open_video(conn, vid)
+                found = [] if listed else cl.find_video(conn, vid)
+            elif m == "book":
+                found = cl.search_books(conn, zoek)
+            elif m in cl.HAND_MEDIA:
+                found = cl.search_items(conn, m, zoek)
         st = cl.refresh_state(conn) if m in REFRESHABLE and show == "open" else None
         gone = cl.get(conn, weg) if weg else None
         gone = gone if gone and gone["status"] == "dropped" else None
@@ -572,7 +589,7 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
     if m == "book" and show == "open":
         body += find_books(zoek, found, q)
     if m in cl.HAND_MEDIA and show == "open":
-        body += find_items(m, zoek, found, q, st)
+        body += find_items(m, zoek, found, q, st, vid, listed)
     if m == "work" and show == "open":
         body += add_work_form(files)
     return Title(f"Consumelijst {q}"), Main(*body)
@@ -642,10 +659,15 @@ def post_add_book(item_id: str, q: str = ""):
 @app.post("/find")
 def post_find(m: str, q: str = "", zoek: str = "", force: str = ""):
     """A search on a refreshable tab: ask the box for fresh items (unless it just
-    refreshed), then show the results of what is there now."""
+    refreshed), then show the results of what is there now. A YouTube link asks
+    for that one video, and asks nothing when the video is known already, unless
+    he forces a refresh (then an ordinary one)."""
     if m in REFRESHABLE:
+        vid = cl.youtube_id(zoek) if m == "watch" else None
         with closing(db()) as conn:
-            cl.request_refresh(conn, force=bool(force))
+            known = vid and (cl.open_video(conn, vid) or cl.find_video(conn, vid))
+            if force or not known:
+                cl.request_refresh(conn, force=bool(force), video_id=None if known else vid)
     return RedirectResponse(f"/?{_qs(q=q, m=m, zoek=zoek.strip())}#find", status_code=303)
 
 

@@ -26,7 +26,7 @@ from pathlib import Path
 
 from fastcore.script import call_parse
 
-from .consume_list import init_consume_schema
+from .consume_list import add_columns, init_consume_schema
 
 DEFAULT_DB = Path.home() / "code_data" / "l-space-librarian" / "l-space.db"
 
@@ -138,22 +138,13 @@ def connect(override: str | None = None) -> sqlite3.Connection:
     return conn
 
 
-def _migrate_columns(conn: sqlite3.Connection) -> None:
-    """Guarded ALTER TABLE for columns added after the first ITEMS_DDL shipped.
-    Idempotent: only adds a column absent from the live table."""
-    have = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
-    for col, decl in _MIGRATION_COLUMNS.items():
-        if col not in have:
-            conn.execute(f"ALTER TABLE items ADD COLUMN {col} {decl};")
-
-
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create tables + indexes if absent, migrate late-added columns. Idempotent."""
     conn.execute(ITEMS_DDL)
     conn.execute(RATINGS_DDL)
     conn.execute(QUERIES_DDL)
     conn.execute(QUERY_LABELS_DDL)
-    _migrate_columns(conn)
+    add_columns(conn, "items", _MIGRATION_COLUMNS)
     for ddl in INDEXES_DDL:
         conn.execute(ddl)
     conn.commit()

@@ -4,7 +4,8 @@ The consume list as a web page for phone, Boox and Mac. It reads and writes
 `consume_items` in `l-space.db`. The logic lives in
 `consume_selection/consume_list.py`. Most items arrive through the advice
 (`_CONSUME_ADVICE` → `_CONSUME_LIST`), but every tab can also add one by hand,
-from the catalogue only; there is no free-text entry. The Boeken tab searches his
+from the catalogue only; there is no free-text entry. The one exception is a
+YouTube link on Kijken (see below). The Boeken tab searches his
 LibraryThing and ToRead books (since 2026-10-24). Artikelen, Kijken and Luisteren
 search Readwise, ToRead, Hopswiki, Watch Later and the podcast feeds (since
 2026-11-12). The list stays a filter against hoarding: when an add by hand puts
@@ -23,6 +24,12 @@ writes its result back. While a request is open the page reloads itself every
 5 s. After 5 minutes it says that the box job is not running. "Nu verversen"
 forces a refresh. Podcasts have no on-demand refresh, because their feeds are
 fetched on the Mac at night.
+
+**A YouTube link on Kijken** (2026-12-27). The search box also takes a share link
+(`youtu.be/…`, `watch?v=…`, `shorts/…`, `live/…`) and shows that one video. A
+video that is not in the catalogue goes into the request as `video_id`; the box
+looks it up and stores it with source `youtube-link`. It has no AI rating and the
+advice never offers it, because it is not in his playlist.
 
 Five tabs: Boeken, Artikelen, Kijken, Luisteren, Werk. **Werk** is reading his job
 needs, by a deadline: added by hand here only (typed in, or a ToRead file), with
