@@ -206,11 +206,7 @@ def upsert_item(conn, row: dict, *, consumed: int, consumed_at_val: str | None) 
 
 def upsert_owned(conn, row: dict) -> None:
     """Idempotent upsert of an owned-only book into `lt_owned` (not `items`)."""
-    cols = cl.LT_OWNED_COLS
-    conn.execute(
-        f"INSERT INTO lt_owned ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
-        f"ON CONFLICT(id) DO UPDATE SET {', '.join(f'{c}=excluded.{c}' for c in cols[1:])}",
-        [row[c] for c in cols])
+    upsert_row(conn, row, table="lt_owned")
 
 
 def start_reading(conn, item_id: str) -> None:

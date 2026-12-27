@@ -33,18 +33,16 @@ from pathlib import Path
 
 from fastcore.script import call_parse
 
+from consume_selection.consume_list import INGEST_COLS
 from consume_selection.db import connect, init_schema
 
 # Columns refreshed on every ingest (metadata can legitimately change in Reader).
 # Deliberately excludes the enrichment columns so re-ingest preserves them.
-_INGEST_COLS = [
-    "source", "title", "author", "url", "source_url", "site_name",
-    "summary", "item_type", "word_count", "location", "added_at", "ingested_at",
-]
+_INGEST_COLS = list(INGEST_COLS)
 
 
-def upsert_row(conn, row: dict, *, extra_cols: tuple[str, ...] = ()) -> None:
-    """Idempotent single-row upsert into `items`, shared by every source adapter so
+def upsert_row(conn, row: dict, *, extra_cols: tuple[str, ...] = (), table: str = "items") -> None:
+    """Idempotent single-row upsert into `items` (or `lt_owned`), shared by every source adapter so
     the INSERT…ON CONFLICT tail lives in ONE place (was copy-pasted across
     librarything/toread/podcasts — /simplify 2026-07-05). Writes id + the ingest-owned
     columns (`_INGEST_COLS`) + the adapter's `extra_cols` (e.g. consumed/consumed_at,
@@ -54,7 +52,7 @@ def upsert_row(conn, row: dict, *, extra_cols: tuple[str, ...] = ()) -> None:
     placeholders = ", ".join(["?"] * len(cols))
     update_set = ", ".join(f"{c}=excluded.{c}" for c in _INGEST_COLS + list(extra_cols))
     conn.execute(
-        f"INSERT INTO items ({', '.join(cols)}) VALUES ({placeholders}) "
+        f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({placeholders}) "
         f"ON CONFLICT(id) DO UPDATE SET {update_set}",
         [row[c] for c in cols],
     )
