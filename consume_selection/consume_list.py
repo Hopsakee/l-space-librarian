@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import re
 import sqlite3
 
 MEDIA = ("book", "article", "watch", "listen", "work")
@@ -158,14 +159,15 @@ CREATE TABLE IF NOT EXISTS catalogue_refresh (
     started_at   TEXT,                -- by the box, when it claims the request
     done_at      TEXT,                -- by the box
     ok           INTEGER,             -- 1 = every step worked
-    result       TEXT                 -- one line for the page, Dutch
+    result       TEXT,                -- one line for the page, Dutch
+    video_id     TEXT                 -- also look up this YouTube video (a pasted link)
 );
 """
 REFRESH_FRESH_MIN = 10   # a search within this many minutes of a refresh asks none
 REFRESH_STUCK_MIN = 5    # a request still waiting after this long: the box job is not running
 
 # Columns added after the table first shipped. SQLite adds a column in place, so
-# these need no rebuild; `_add_columns` adds what an older table lacks.
+# these need no rebuild; `add_columns` adds what an older table lacks.
 ADDED_COLUMNS = {
     # 2026-11-18, Jelle: articles he can listen to in Reader on the bike instead
     # of reading. Strict: needing a graph, table, code or formula means read.
@@ -187,7 +189,8 @@ def init_consume_schema(conn: sqlite3.Connection) -> None:
     conn.execute(CONSUME_ITEMS_DDL)
     conn.execute(REFRESH_DDL)
     _rebuild_if_old(conn)
-    _add_columns(conn)
+    add_columns(conn, "consume_items", ADDED_COLUMNS)
+    add_columns(conn, "catalogue_refresh", {"video_id": "TEXT"})  # 2026-12-27
     for ddl in CONSUME_INDEXES_DDL:
         conn.execute(ddl)
     conn.commit()
@@ -222,11 +225,12 @@ def _rebuild_if_old(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _add_columns(conn: sqlite3.Connection) -> None:
-    have = {r[1] for r in conn.execute("PRAGMA table_info(consume_items)")}
-    for col, decl in ADDED_COLUMNS.items():
+def add_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """Add the columns an older table lacks. Idempotent."""
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for col, decl in columns.items():
         if col not in have:
-            conn.execute(f"ALTER TABLE consume_items ADD COLUMN {col} {decl}")
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def _now() -> str:
@@ -502,17 +506,22 @@ def refresh_state(conn, now: _dt.datetime | None = None) -> dict:
     return {"pending": pending, "stuck": pending and age > REFRESH_STUCK_MIN,
             "done_at": done["done_at"] if done else None, "ok": bool(done and done["ok"]),
             "result": done["result"] if done else None,
+            "video_id": last["video_id"] if last else None,
             "fresh": done_age is not None and done_age < REFRESH_FRESH_MIN}
 
 
-def request_refresh(conn, force: bool = False, now: _dt.datetime | None = None) -> bool:
+def request_refresh(conn, force: bool = False, now: _dt.datetime | None = None,
+                    video_id: str | None = None) -> bool:
     """Ask the box to refresh the catalogue, unless a request is already waiting
-    or (without `force`) the last refresh is recent. True when one was written."""
+    or (without `force`) the last refresh is recent. True when one was written.
+    With `video_id` the box also looks up that one video; only a request for the
+    same video can then stand in for this one."""
     st = refresh_state(conn, now)
-    if (st["pending"] and not st["stuck"]) or (st["fresh"] and not force):
+    covered = video_id in (None, st["video_id"])
+    if covered and ((st["pending"] and not st["stuck"]) or (st["fresh"] and not force)):
         return False
-    conn.execute("INSERT INTO catalogue_refresh (requested_at) VALUES (?)",
-                 (_utc(now).isoformat(),))
+    conn.execute("INSERT INTO catalogue_refresh (requested_at, video_id) VALUES (?, ?)",
+                 (_utc(now).isoformat(), video_id))
     conn.commit()
     return True
 
@@ -524,7 +533,8 @@ def request_refresh(conn, force: bool = False, now: _dt.datetime | None = None) 
 
 HAND_MEDIA = ("article", "watch", "listen")
 # catalogue source -> consume_items.source, so the card reads like advice rows
-_SOURCE = {"youtube-wl": "youtube", "youtube-course": "youtube", "podcast-opml": "podcast"}
+_SOURCE = {"youtube-wl": "youtube", "youtube-course": "youtube", "youtube-link": "youtube",
+           "podcast-opml": "podcast"}
 # A model's tier for an item, from `ratings`: Sonnet raters first (the nightly
 # YouTube and podcast raters), never his own ('ik') or the untagged 'bare'.
 _AI_TIER = ("(SELECT upper(r.tier) FROM ratings r WHERE r.item_id = i.id "
@@ -532,22 +542,53 @@ _AI_TIER = ("(SELECT upper(r.tier) FROM ratings r WHERE r.item_id = i.id "
             "ORDER BY r.rater LIKE 'claude-sonnet%' DESC, r.rater LIMIT 1)")
 
 
+# A YouTube link in any form the share buttons give, also inside other text.
+_YOUTUBE_RE = re.compile(
+    r"(?<![\w.-])(?:www\.|m\.|music\.)?"
+    r"(?:youtu\.be/|youtube\.com/(?:shorts/|live/|embed/|watch\?(?:[^\s#]*&)?v=))"
+    r"([\w-]{11})(?![\w-])", re.ASCII)
+
+
+def youtube_id(text: str) -> str | None:
+    """The video id in a YouTube link, or None when `text` holds no such link."""
+    m = _YOUTUBE_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+def open_video(conn, video_id: str) -> sqlite3.Row | None:
+    """The open list row for this YouTube video, however it was added."""
+    return conn.execute(
+        "SELECT c.* FROM consume_items c LEFT JOIN items i ON i.id = c.item_id "
+        "WHERE c.status IN ('todo','doing') AND (c.item_id = :v OR instr(c.url, :v) > 0 "
+        "OR instr(i.source_url, :v) > 0) ORDER BY c.id DESC LIMIT 1", {"v": video_id}).fetchone()
+
+
 def search_items(conn, media: str, text: str, limit: int = 15) -> list[sqlite3.Row]:
     """Catalogue items of one medium whose title or author contains `text`, not
     already open on the list. Not yet consumed first, then the best AI tier."""
     if media not in HAND_MEDIA:
         raise ValueError(f"medium must be one of {HAND_MEDIA}, not {media!r}")
-    like = f"%{text.strip()}%"
+    return _pickable(conn, media, "(i.title LIKE :t OR i.author LIKE :t) "
+                     "AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%')",
+                     f"%{text.strip()}%", limit)
+
+
+def find_video(conn, video_id: str) -> list[sqlite3.Row]:
+    """The catalogue rows of one YouTube video, also when it has left the
+    playlist. Same rows as `search_items`; ask `open_video` first."""
+    return _pickable(conn, "watch", "(i.id = :t OR instr(i.source_url, :t) > 0)", video_id)
+
+
+def _pickable(conn, media: str, match: str, value: str, limit: int = 15) -> list[sqlite3.Row]:
     return conn.execute(
         f"SELECT * FROM (SELECT i.id, i.title, i.author, i.source, i.consumed, "
         f"{_AI_TIER} AS ai_tier FROM items i "
         "JOIN item_media m ON m.item_id = i.id "
-        "WHERE m.media = :m AND (i.title LIKE :t OR i.author LIKE :t) "
-        "AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%') "
+        f"WHERE m.media = :m AND {match} "
         "AND i.id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL "
         "                 AND status IN ('todo','doing'))) "
         "ORDER BY consumed, ai_tier IS NULL, ai_tier, title LIMIT :n",
-        {"m": media, "t": like, "n": limit}).fetchall()
+        {"m": media, "t": value, "n": limit}).fetchall()
 
 
 def _links(item) -> dict:

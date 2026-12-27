@@ -1,5 +1,7 @@
 # l-space-librarian
 
+> **Work on this repo in: the box** <!-- workplace: box -->
+
 The **Librarian** that collects consumable items into **L-space** — a local
 SQLite index (`l-space.db`) for prioritising what to read/watch without spending
 hours triaging. ("L-space" is the library-space of Unseen University in Terry

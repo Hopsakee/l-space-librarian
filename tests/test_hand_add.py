@@ -131,3 +131,72 @@ def test_refresh_request_lifecycle(conn):
     assert cl.request_refresh(conn, force=True, now=t2)         # the button forces one
     assert not cl.request_refresh(conn, now=t2 + dt.timedelta(minutes=1))  # still waiting
     assert cl.request_refresh(conn, now=t0 + dt.timedelta(minutes=30))  # stuck: ask again
+
+
+# --- a pasted YouTube link (2026-12-27) ---
+
+VID = "jYb8SDka3aw"
+
+
+@pytest.mark.parametrize("text", [
+    f"https://youtu.be/{VID}", f"https://youtu.be/{VID}?si=AbC123&t=42", f"youtu.be/{VID}",
+    f"https://www.youtube.com/watch?v={VID}", f"https://m.youtube.com/watch?app=desktop&v={VID}&t=1s",
+    f"https://youtube.com/shorts/{VID}?si=x", f"https://www.youtube.com/live/{VID}",
+    f"Kijk dit eens: https://youtu.be/{VID}."])
+def test_youtube_id_from_share_links(text):
+    assert cl.youtube_id(text) == VID
+
+
+@pytest.mark.parametrize("text", [
+    "", "dams", VID, f"https://notyoutu.be/{VID}", f"https://vimeo.com/{VID}",
+    "https://youtu.be/short", f"https://youtu.be/{VID}toolong",
+    "https://www.youtube.com/playlist?list=PL1234567890"])
+def test_youtube_id_none_for_anything_else(text):
+    assert cl.youtube_id(text) is None
+
+
+def video(conn, item_id, source, url, source_url, location):
+    conn.execute("INSERT INTO items (id, source, item_type, title, url, source_url, location, "
+                 "ingested_at) VALUES (?, ?, 'video', 'Creators', ?, ?, ?, 'x')",
+                 (item_id, source, url, source_url, location))
+
+
+def test_link_finds_the_video_even_when_gone(conn):
+    watch = f"https://www.youtube.com/watch?v={VID}"
+    video(conn, VID, "youtube-link", watch, watch, "GONE:2026-11-01")
+    assert [r["id"] for r in cl.find_video(conn, VID)] == [VID]
+    iid, _ = cl.add_item(conn, VID, "watch", Q)
+    assert cl.get(conn, iid)["source"] == "youtube"
+    assert cl.open_video(conn, VID)["id"] == iid
+    assert cl.find_video(conn, VID) == []      # on the list: not offered twice
+
+
+def test_link_finds_a_readwise_video(conn):
+    video(conn, "rw-v", "readwise", "https://read.readwise.io/read/rw-v",
+          f"https://youtube.com/watch?v={VID}&si=x", "later")
+    assert [r["id"] for r in cl.find_video(conn, VID)] == ["rw-v"]
+
+
+def test_open_video_without_a_catalogue_item(conn):
+    conn.execute("INSERT INTO consume_items (title, media_type, status, quarters, url, updated_at) "
+                 "VALUES ('typed', 'watch', 'todo', '[]', ?, 'x')", (f"https://youtu.be/{VID}",))
+    assert cl.open_video(conn, VID)["title"] == "typed"
+
+
+def test_refresh_request_for_one_video(conn):
+    import datetime as dt
+    t0 = dt.datetime(2026, 12, 27, 10, 0, tzinfo=dt.timezone.utc)
+    assert cl.request_refresh(conn, now=t0)                          # an ordinary one waits
+    assert cl.request_refresh(conn, now=t0, video_id=VID)            # it does not cover the video
+    assert not cl.request_refresh(conn, now=t0, video_id=VID)        # this one does
+    conn.execute("UPDATE catalogue_refresh SET done_at = ?, ok = 1", (t0.isoformat(),))
+    assert not cl.request_refresh(conn, now=t0, video_id=VID)        # just looked up
+    assert cl.request_refresh(conn, now=t0, video_id="other_video")
+
+
+def test_old_refresh_table_gains_the_video_column(conn):
+    conn.execute("DROP TABLE catalogue_refresh")
+    conn.execute("CREATE TABLE catalogue_refresh (id INTEGER PRIMARY KEY, requested_at TEXT NOT NULL, "
+                 "started_at TEXT, done_at TEXT, ok INTEGER, result TEXT)")
+    cl.init_consume_schema(conn)
+    assert cl.request_refresh(conn, video_id=VID)
