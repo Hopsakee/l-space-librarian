@@ -263,6 +263,12 @@ def card(r, back: str, stale: str | None = None):
         parts.append(Div(_post(iid, "carry", back,
                                Input(type="hidden", name="quarter", value=stale),
                                Button(f"Naar {stale}")), cls="row"))
+    elif r["on_hold_since"]:
+        parts += progress_line(r)
+        parts.append(P(f"On hold sinds {nl_date(r['on_hold_since'])}", cls="meta"))
+        parts.append(Div(_post(iid, "carry", back,
+                               Input(type="hidden", name="quarter", value=cl.current_quarter()),
+                               Button("Verder lezen")), cls="row"))
     elif r["status"] == "dropped":
         parts.append(P(f"Gevallen {r['dropped_at'] or ''}: {r['drop_code'] or '—'}"
                        + (f" — {r['drop_text']}" if r["drop_text"] else ""), cls="meta"))
@@ -276,7 +282,9 @@ def card(r, back: str, stale: str | None = None):
             parts += book_progress(r, back)
         parts.append(Div(_post(iid, "status", back, *[
             Button(lbl, name="status", value=s, cls="on" if r["status"] == s else "")
-            for s, lbl in STATUS_LABEL.items()]), cls="row"))
+            for s, lbl in STATUS_LABEL.items()]),
+            _post(iid, "hold", back, Button("On hold"))
+            if r["media_type"] == "book" and r["status"] != "done" else None, cls="row"))
 
     work = r["media_type"] == "work"
     if not stale and not work:  # his verdict tunes the rating prompts; work isn't rated
@@ -383,14 +391,19 @@ def add_work_form(files) -> list:
                  Button("Toevoegen"), method="post", action="/work/add", cls="addwork")]
 
 
+def progress_line(r) -> list:
+    """Where he is in a book."""
+    page, total = r["page_current"] or 0, r["pages_total"]
+    if total:
+        txt = f"p. {page} / {total} · {round(100 * page / total)}%"
+        return [P(txt, cls="meta"), Progress(value=str(page), max=str(total))]
+    return [P(f"p. {page}" + (" · aantal pagina's onbekend (zie Meer)"), cls="meta")]
+
+
 def book_progress(r, back: str) -> list:
     """Where he is in a book, and one field to move the bookmark."""
     iid, page, total = r["id"], r["page_current"] or 0, r["pages_total"]
-    if total:
-        txt = f"p. {page} / {total} · {round(100 * page / total)}%"
-        out = [P(txt, cls="meta"), Progress(value=str(page), max=str(total))]
-    else:
-        out = [P(f"p. {page}" + (" · aantal pagina's onbekend (zie Meer)"), cls="meta")]
+    out = progress_line(r)
     out.append(Div(_post(iid, "page", back,
                          Input(name="page", type="number", inputmode="numeric", min="0",
                                max=str(total) if total else None, value=str(page),
@@ -544,6 +557,7 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
         n = cl.counts(conn, q, "open" if add else show)
         w = cl.wip(conn)
         stale = cl.stale_open(conn, q, m, by_ear=bool(oor)) if show == "open" and q == now else []
+        held = cl.on_hold(conn) if m == "book" and show == "open" and q == now else []
         found, vid, listed = [], None, None
         if zoek.strip() and add:
             vid = cl.youtube_id(zoek) if m == "watch" else None
@@ -585,7 +599,7 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
     if m == "book":
         over = w["books_over_cap"]
         body.append(P(f"Boeken open: {w['books_open']} · grens {w['book_cap']}"
-                      + (" — eerst een boek afmaken of laten vallen" if over else ""),
+                      + (" — eerst een boek afmaken, on hold zetten of laten vallen" if over else ""),
                       cls="wip over" if over else "wip"))
     if gone:
         body.append(made_way(gone, back))
@@ -601,6 +615,10 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
         body.append(H2(f"Open uit eerdere kwartalen ({len(stale)})", cls="section"))
         body.append(P("Meenemen naar dit kwartaal, of laten vallen.", cls="meta"))
         body += [card(r, back, stale=q) for r in stale]
+    if held:
+        body.append(H2(f"On hold ({len(held)})", cls="section"))
+        body.append(P("Telt niet mee voor de grens.", cls="meta"))
+        body += [card(r, back) for r in held]
     return Title(f"Consumelijst {q}"), Main(*body)
 
 
@@ -647,6 +665,11 @@ def post_drop(iid: int, code: str, text: str = "", back: str = ""):
 @app.post("/item/{iid}/page")
 def post_page(iid: int, page: int, back: str = ""):
     return _apply(iid, back, cl.set_page, page)
+
+
+@app.post("/item/{iid}/hold")
+def post_hold(iid: int, back: str = ""):
+    return _apply(iid, back, cl.hold)
 
 
 @app.post("/item/{iid}/pages")

@@ -9,6 +9,7 @@ pytest.importorskip("fasthtml")
 from starlette.testclient import TestClient  # noqa: E402
 
 from consume_selection.db import connect, init_schema  # noqa: E402
+from consume_selection import consume_list as cl  # noqa: E402
 
 FORMS = {"book": "Boek toevoegen", "article": "Artikel toevoegen", "watch": "Video toevoegen",
          "listen": "Aflevering toevoegen", "work": "Werkdocument toevoegen"}
@@ -40,3 +41,18 @@ def test_prive_has_no_add_tab(page):
 def test_a_search_stays_on_the_add_tab(page):
     r = page.post("/find", data={"m": "watch", "zoek": "dams"}, follow_redirects=False)
     assert r.status_code == 303 and "show=add" in r.headers["location"]
+
+
+def test_a_book_goes_on_hold_and_back(page):
+    conn = connect()
+    conn.execute("INSERT INTO items (id, source, title, item_type, word_count, ingested_at) "
+                 "VALUES ('lt-1', 'librarything', 'De imitatie', 'book', 27500, 'x')")
+    iid = cl.add_book(conn, "lt-1", cl.current_quarter())
+    conn.close()
+    assert "On hold (" not in page.get("/?m=book").text
+    page.post(f"/item/{iid}/hold", data={"back": "m=book"})
+    html = page.get("/?m=book").text
+    assert "On hold (1)" in html and "Verder lezen" in html and "Boeken open: 0" in html
+    page.post(f"/item/{iid}/carry", data={"back": "m=book", "quarter": cl.current_quarter()})
+    html = page.get("/?m=book").text
+    assert "On hold (" not in html and "Boeken open: 1" in html
