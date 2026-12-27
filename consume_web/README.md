@@ -3,10 +3,12 @@
 The consume list as a web page for phone, Boox and Mac. It reads and writes
 `consume_items` in `l-space.db`. The logic lives in
 `consume_selection/consume_list.py`. Most items arrive through the advice
-(`_CONSUME_ADVICE` → `_CONSUME_LIST`), but every tab can also add one by hand,
-from the catalogue only; there is no free-text entry. The one exception is a
+(`_CONSUME_ADVICE` → `_CONSUME_LIST`), but every medium also has a **Toevoegen**
+tab (next to Open, Klaar and Gevallen) to add one by hand, from the catalogue
+only; there is no free-text entry. The one exception is a
 YouTube link on Kijken (see below). The Boeken tab searches his
-LibraryThing and ToRead books (since 2026-10-24). Artikelen, Kijken and Luisteren
+LibraryThing and ToRead books (since 2026-10-24), also the ones he only owns
+(table `lt_owned`), which the advice never sees. Artikelen, Kijken and Luisteren
 search Readwise, ToRead, Hopswiki, Watch Later and the podcast feeds (since
 2026-11-12). The list stays a filter against hoarding: when an add by hand puts
 the list over its cap, one advice item he has not started (`lane` set, status
@@ -88,7 +90,7 @@ Expected: `container ok`, `box ok`, then `ok`.
 
 ```bash
 CONSUME_DB=/path/to/a/copy/l-space.db uv run consume_web/app.py   # 127.0.0.1:8765
-uv run --with pytest --with fastcore pytest tests/test_consume_list.py
+uv run --with pytest --with python-fasthtml==0.14.12 pytest -q
 ```
 
-Test against a copy, never the live file.
+Without FastHTML the page tests (`tests/test_web_tabs.py`) are skipped. Test against a copy, never the live file.

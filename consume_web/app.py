@@ -41,7 +41,9 @@ MEDIA_LABEL = {"book": "Boeken", "article": "Artikelen", "watch": "Kijken", "lis
 DAYS = ("ma", "di", "wo", "do", "vr", "za", "zo")
 MONTHS = ("jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec")
 STATUS_LABEL = {"todo": "Te doen", "doing": "Bezig", "done": "Klaar"}
-SHOW_LABEL = {"open": "Open", "done": "Klaar", "dropped": "Gevallen"}
+# "add" is not a status: it is the page with the search and add forms, so a
+# search lands at the top instead of below the whole list (Jelle, 2026-11-28).
+SHOW_LABEL = {"open": "Open", "done": "Klaar", "dropped": "Gevallen", "add": "Toevoegen"}
 
 CSS = """
 :root { --fg:#000; --bg:#fff; --line:#000; --soft:#444; --on-fg:#fff; }
@@ -403,7 +405,8 @@ def find_books(zoek: str, results, q: str) -> list:
     out = [H2("Boek toevoegen", cls="section"),
            Form(Input(name="zoek", value=zoek, placeholder="titel of auteur", type="search",
                       aria_label="zoek een boek"),
-                Input(type="hidden", name="m", value="book"),
+                Input(type="hidden", name="m", value="book"), Input(type="hidden", name="q", value=q),
+                Input(type="hidden", name="show", value="add"),
                 Button("Zoek"), method="get", action="/", cls="find")]
     if zoek and not results:
         out.append(P("Geen boek gevonden in LibraryThing of ToRead.", cls="meta"))
@@ -468,10 +471,11 @@ def find_items(m: str, zoek: str, results, q: str, st: dict | None = None,
     works too (2026-12-27): `vid` is its video, `listed` its row when on the list."""
     title, none = ADD_LABEL[m]
     hint = "titel, kanaal of YouTube-link" if m == "watch" else "titel, kanaal of auteur"
-    out = [H2(title, cls="section", id="find"),
+    out = [H2(title, cls="section"),
            Form(Input(name="zoek", value=zoek, placeholder=hint, type="search",
                       aria_label=title.lower()),
                 Input(type="hidden", name="m", value=m), Input(type="hidden", name="q", value=q),
+                Input(type="hidden", name="show", value="add"),
                 Button("Zoek"), method="post" if st else "get", action="/find" if st else "/",
                 cls="find")]
     if st:
@@ -527,17 +531,21 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
     q = q if len(q) == 7 and q[4:6] == "-Q" else now
     m = "prive" if m == "hoggle" else m  # the tab's name until 2026-12-01; old bookmarks
     m = m if m in cl.TABS else "listen"
-    show = show if show in SHOW_LABEL else "open"
+    # Privé has no add form: its items come from Hoggle or from Braincave.
+    shows = [k for k in SHOW_LABEL if k != "add" or m in cl.MEDIA]
+    show = show if show in shows else "open"
+    add = show == "add"
     oor = 1 if oor and m == "article" else 0
     back = _qs(q=q, m=m, show=show, oor=oor or None)
     with closing(db()) as conn:
-        items = cl.list_items(conn, q, m, show, by_ear=bool(oor))
-        n_ear = (len(cl.list_items(conn, q, m, show, by_ear=True)) if m == "article" else 0)
-        n = cl.counts(conn, q, show)
+        items = [] if add else cl.list_items(conn, q, m, show, by_ear=bool(oor))
+        by_ear_nav = m == "article" and not add
+        n_ear = len(cl.list_items(conn, q, m, show, by_ear=True)) if by_ear_nav else 0
+        n = cl.counts(conn, q, "open" if add else show)
         w = cl.wip(conn)
         stale = cl.stale_open(conn, q, m, by_ear=bool(oor)) if show == "open" and q == now else []
         found, vid, listed = [], None, None
-        if zoek.strip() and show == "open":
+        if zoek.strip() and add:
             vid = cl.youtube_id(zoek) if m == "watch" else None
             if vid:
                 listed = cl.open_video(conn, vid)
@@ -546,10 +554,10 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
                 found = cl.search_books(conn, zoek)
             elif m in cl.HAND_MEDIA:
                 found = cl.search_items(conn, m, zoek)
-        st = cl.refresh_state(conn) if m in REFRESHABLE and show == "open" else None
+        st = cl.refresh_state(conn) if m in REFRESHABLE and add else None
         gone = cl.get(conn, weg) if weg else None
         gone = gone if gone and gone["status"] == "dropped" else None
-        files = cl.toread_files(conn) if m == "work" and show == "open" else []
+        files = cl.toread_files(conn) if m == "work" and add else []
 
     wip_txt = (f"Open: {w['open']} ({w['this_quarter']} dit kwartaal, "
                f"{w['open'] - w['this_quarter']} uit eerdere) · grens {w['cap']} "
@@ -566,10 +574,10 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
                    A(f"{cl.shift_quarter(q, 1)} →", href="/?" + _qs(q=cl.shift_quarter(q, 1), m=m, show=show)))),
         Nav(*[A(f"{MEDIA_LABEL[k]} ({n[k]})", href="/?" + _qs(q=q, m=k, show=show),
                 cls="on" if k == m else "") for k in cl.TABS]),
-        Nav(*[A(lbl, href="/?" + _qs(q=q, m=m, show=k), cls="on" if k == show else "")
-              for k, lbl in SHOW_LABEL.items()]),
+        Nav(*[A(SHOW_LABEL[k], href="/?" + _qs(q=q, m=m, show=k), cls="on" if k == show else "")
+              for k in shows]),
     ]
-    if m == "article":
+    if by_ear_nav:
         # On the bike he wants only what works by ear (Jelle, 2026-11-18).
         body.append(Nav(A("Alles", href="/?" + _qs(q=q, m=m, show=show), cls="" if oor else "on"),
                         A(f"🎧 Voorlezen ({n_ear})", href="/?" + _qs(q=q, m=m, show=show, oor=1),
@@ -581,17 +589,18 @@ def index(q: str = "", m: str = "listen", show: str = "open", zoek: str = "", we
                       cls="wip over" if over else "wip"))
     if gone:
         body.append(made_way(gone, back))
-    body += [card(r, back) for r in items] or [P("Niets hier.", cls="empty")]
+    if not add:
+        body += [card(r, back) for r in items] or [P("Niets hier.", cls="empty")]
+    elif m == "book":
+        body += find_books(zoek, found, q)
+    elif m == "work":
+        body += add_work_form(files)
+    else:
+        body += find_items(m, zoek, found, q, st, vid, listed)
     if stale:
         body.append(H2(f"Open uit eerdere kwartalen ({len(stale)})", cls="section"))
         body.append(P("Meenemen naar dit kwartaal, of laten vallen.", cls="meta"))
         body += [card(r, back, stale=q) for r in stale]
-    if m == "book" and show == "open":
-        body += find_books(zoek, found, q)
-    if m in cl.HAND_MEDIA and show == "open":
-        body += find_items(m, zoek, found, q, st, vid, listed)
-    if m == "work" and show == "open":
-        body += add_work_form(files)
     return Title(f"Consumelijst {q}"), Main(*body)
 
 
@@ -668,7 +677,7 @@ def post_find(m: str, q: str = "", zoek: str = "", force: str = ""):
             known = vid and (cl.open_video(conn, vid) or cl.find_video(conn, vid))
             if force or not known:
                 cl.request_refresh(conn, force=bool(force), video_id=None if known else vid)
-    return RedirectResponse(f"/?{_qs(q=q, m=m, zoek=zoek.strip())}#find", status_code=303)
+    return RedirectResponse(f"/?{_qs(q=q, m=m, show='add', zoek=zoek.strip())}", status_code=303)
 
 
 @app.post("/item/add")

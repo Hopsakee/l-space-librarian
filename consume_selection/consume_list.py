@@ -132,6 +132,7 @@ CREATE TABLE IF NOT EXISTS consume_items (
 # Which consume medium a catalogue item is. The one place the book rule lives:
 # books come from LibraryThing, or are a ToRead EPUB or a ToRead PDF over
 # BOOK_MIN_PAGES; any other text (Readwise, Hopswiki, short PDFs) is an article.
+_PAGES_SQL = f"CAST(round(word_count * 1.0 / {WORDS_PER_PAGE}) AS INTEGER)"
 ITEM_MEDIA_DDL = f"""
 CREATE VIEW item_media AS
 SELECT id AS item_id,
@@ -142,8 +143,26 @@ SELECT id AS item_id,
             WHEN source = 'toread' AND item_type = 'pdf'
                  AND word_count > {BOOK_MIN_PAGES * WORDS_PER_PAGE} THEN 'book'
             ELSE 'article' END AS media,
-       CAST(round(word_count * 1.0 / {WORDS_PER_PAGE}) AS INTEGER) AS pages
+       {_PAGES_SQL} AS pages
 FROM items;
+"""
+
+# The columns of `items` that every ingest writes (see ingest.upsert_row). Here and
+# not in ingest.py, because the web container has only this module and db.py.
+INGEST_COLS = ("source", "title", "author", "url", "source_url", "site_name",
+               "summary", "item_type", "word_count", "location", "added_at", "ingested_at")
+
+# Books he owns but has not marked To read / Read / Currently reading (LibraryThing
+# 'Your library', 'pBook', ...). Kept OUT of `items` on purpose: every candidate
+# query (advice, topic tags, BM25) takes `items` with consumed=0, and owning a book
+# is no reason to recommend it. The add search reads this table too, because
+# owning it is exactly why he may pick it himself (Jelle, 2026-11-28, Moby Dick).
+# `add_book` copies a row over.
+LT_OWNED_DDL = f"""
+CREATE TABLE IF NOT EXISTS lt_owned (
+    id TEXT PRIMARY KEY,
+    {", ".join(c + (" INTEGER" if c == "word_count" else " TEXT") for c in INGEST_COLS)}
+);
 """
 
 # Asking the box to refresh the catalogue (Jelle, 2026-11-12: what he adds by
@@ -188,6 +207,7 @@ def init_consume_schema(conn: sqlite3.Connection) -> None:
     conn.execute(ITEM_MEDIA_DDL)
     conn.execute(CONSUME_ITEMS_DDL)
     conn.execute(REFRESH_DDL)
+    conn.execute(LT_OWNED_DDL)
     _rebuild_if_old(conn)
     add_columns(conn, "consume_items", ADDED_COLUMNS)
     add_columns(conn, "catalogue_refresh", {"video_id": "TEXT"})  # 2026-12-27
@@ -444,23 +464,33 @@ def set_pages_total(conn, iid: int, pages: int | None) -> None:
 
 
 def search_books(conn, text: str, limit: int = 15) -> list[sqlite3.Row]:
-    """Books he owns (LibraryThing, ToRead) whose title or author contains `text`,
-    not already open on the list. Unread first."""
+    """Books he owns (LibraryThing, ToRead, and owned-only LibraryThing books in
+    `lt_owned`) whose title or author contains `text`, not already open on the
+    list. Unread first."""
     like = f"%{text.strip()}%"
     return conn.execute(
-        "SELECT i.id, i.title, i.author, i.source, i.consumed, m.pages FROM items i "
-        "JOIN item_media m ON m.item_id = i.id "
-        "WHERE m.media = 'book' AND (i.title LIKE :t OR i.author LIKE :t) "
-        "AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%') "
-        "AND i.id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL "
-        "                 AND status IN ('todo','doing')) "
-        "ORDER BY i.consumed, i.title LIMIT :n", {"t": like, "n": limit}).fetchall()
+        "SELECT * FROM ("
+        " SELECT i.id, i.title, i.author, i.source, i.consumed, m.pages FROM items i"
+        " JOIN item_media m ON m.item_id = i.id"
+        " WHERE m.media = 'book' AND (i.location IS NULL OR i.location NOT LIKE 'GONE:%')"
+        " UNION ALL"
+        f" SELECT id, title, author, source, 0, {_PAGES_SQL} FROM lt_owned"
+        " WHERE id NOT IN (SELECT id FROM items))"
+        " WHERE (title LIKE :t OR author LIKE :t)"
+        " AND id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL"
+        "                  AND status IN ('todo','doing'))"
+        " ORDER BY consumed, title LIMIT :n", {"t": like, "n": limit}).fetchall()
 
 
 def add_book(conn, item_id: str, quarter: str) -> int:
     """Put a book he owns on the list for `quarter`, by hand: the one thing the
     app may add (Jelle, 2026-10-24: books he picks himself). A book that was on
-    the list before comes back to todo on this quarter instead of a second row."""
+    the list before comes back to todo on this quarter instead of a second row.
+    An owned-only book (`lt_owned`) enters `items` now, as an unread book; once on
+    the list, advice never offers it (it skips anything on consume_items)."""
+    cols = ", ".join(("id", *INGEST_COLS))
+    conn.execute(f"INSERT INTO items ({cols}) SELECT {cols} FROM lt_owned "
+                 "WHERE id = ? AND id NOT IN (SELECT id FROM items)", (item_id,))
     item = conn.execute(
         "SELECT i.*, m.pages FROM items i JOIN item_media m ON m.item_id = i.id "
         "WHERE i.id = ? AND m.media = 'book'", (item_id,)).fetchone()
