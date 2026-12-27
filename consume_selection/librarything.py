@@ -5,7 +5,7 @@ a dict keyed by books_id). This adapter folds it into l-space.db so books sit in
 the SAME catalogue as Readwise articles and YouTube videos — the whole point of
 the firehose: book-vs-article-vs-video tradeoffs become possible.
 
-Three-way collection handling (ISC-3.2) — a book is classified by its collections:
+Collection handling (ISC-3.2) — a book is classified by its collections:
 
   * KNOWN-CANDIDATE ('To read', 'Wishlist')  → an unread book Jelle WANTS to read.
     Upserted `item_type='book'`, `source='librarything'`, `consumed=0` — a real
@@ -23,16 +23,17 @@ Three-way collection handling (ISC-3.2) — a book is classified by its collecti
     NEVER appears as a candidate (candidates filter `consumed=0`) while "what do I
     already know" becomes queryable.
 
-  * KNOWN-OWNED ('Your library', 'pBook', 'eBook', 'aBook')  → format/ownership
-    facets with no reading-intent signal. A book ONLY in these (owned, not read,
-    not to-read) is NOT put in `items` — ownership alone is not a reason to
-    recommend. It goes to the side table `lt_owned`, which only the app's
+  * KNOWN-OWNED ('Your library', 'pBook', 'eBook', 'aBook'; since 2026-12-27 also
+    'Not finished (yet)', 'On hold', 'G8')  → facets with no reading-intent signal:
+    findable by search only. A book ONLY in these (not read, not to-read) is NOT put
+    in `items` — ownership alone is not a reason to recommend. It goes to the side table `lt_owned`, which only the app's
     "Toevoegen" search reads, so he can still pick it himself (2026-11-28).
     A book with no collection at all is ignored.
 
-  * ANYTHING ELSE  → LOGGED to stderr (never silently dropped), so a missing
-    "not finished" category (the negative signal that does NOT exist in the
-    2026-05-17 export) is picked up loudly when a fresh export carries it.
+  * KNOWN-LAPSED ('Wishlist_vervallen')  → a wish he gave up. Ignored.
+
+  * ANYTHING ELSE  → LOGGED to stderr (never silently dropped), so a new
+    collection is noticed.
 
 Star ratings (ISC-3.1): Jelle's own 400 star ratings land in `ratings` as
 `rater='ik'` (his ground-truth taste). Stars → tier per STAR_TIER. Upserted
@@ -68,12 +69,14 @@ EXPORT_DIRS = [
 ]
 EXPORT_GLOB = "librarything_Hopsakee_*.json"
 
-# Collection taxonomy (ISC-3.2). Everything outside these three sets is LOGGED.
+# Collection taxonomy (ISC-3.2). Everything outside KNOWN is LOGGED.
 KNOWN_CANDIDATE = {"To read", "Wishlist"}
 KNOWN_READING = {"Currently reading"}
 KNOWN_READ = {"Read", "Read but unowned"}
-KNOWN_OWNED = {"Your library", "pBook", "eBook", "aBook"}
-KNOWN = KNOWN_CANDIDATE | KNOWN_READING | KNOWN_READ | KNOWN_OWNED
+KNOWN_OWNED = {"Your library", "pBook", "eBook", "aBook", "Not finished (yet)", "On hold", "G8"}
+# A wish he gave up: never a candidate and not findable either (Jelle, 2026-12-27).
+KNOWN_LAPSED = {"Wishlist_vervallen"}
+KNOWN = KNOWN_CANDIDATE | KNOWN_READING | KNOWN_READ | KNOWN_OWNED | KNOWN_LAPSED
 
 # Stars → quality tier (interview round 1; half-stars exist in the export: 3.5, 4.5).
 #   4.5-5 → s | 4 → a | 3-3.5 → b | 2-2.5 → c | ≤1.5 → d
@@ -212,12 +215,12 @@ def upsert_owned(conn, row: dict) -> None:
 def start_reading(conn, item_id: str) -> None:
     """A book he is reading is on the consume list as `doing`. Not on the list yet:
     add it for this quarter. On it as `todo`: start it. Anything else (already
-    doing, or done/dropped on purpose) is left as he set it."""
-    row = conn.execute("SELECT id, status FROM consume_items WHERE item_id = ? "
+    doing, on hold, or done/dropped on purpose) is left as he set it."""
+    row = conn.execute("SELECT id, status, on_hold_since FROM consume_items WHERE item_id = ? "
                        "ORDER BY id DESC", (item_id,)).fetchone()
     if row is None:
         cl.set_status(conn, cl.add_book(conn, item_id, cl.current_quarter()), "doing")
-    elif row["status"] == "todo":
+    elif row["status"] == "todo" and not row["on_hold_since"]:
         cl.set_status(conn, row["id"], "doing")
 
 

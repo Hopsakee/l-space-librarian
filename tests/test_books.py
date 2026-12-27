@@ -190,3 +190,48 @@ def test_owned_book_already_in_items_is_not_listed_twice(conn):
 def test_no_collection_at_all_is_still_ignored():
     from consume_selection.librarything import classify
     assert classify([]) == "ignored"
+
+
+def test_book_on_hold_waits_outside_the_cap(conn):
+    iid = cl.add_book(conn, "lt-1", "2026-Q4")
+    cl.set_page(conn, iid, 40)
+    cl.hold(conn, iid)
+    assert [r["id"] for r in cl.on_hold(conn)] == [iid]
+    assert cl.list_items(conn, "2026-Q4", "book") == [] == cl.stale_open(conn, "2027-Q1", "book")
+    assert (cl.wip(conn)["books_open"], cl.counts(conn, "2026-Q4")["book"]) == (0, 0)
+    assert cl.search_books(conn, "Title lt-1") == []      # still on the list: not offered again
+    cl.carry(conn, iid, cl.current_quarter())
+    row = cl.get(conn, iid)
+    assert (row["status"], row["page_current"], row["on_hold_since"]) == ("doing", 40, None)
+    assert cl.on_hold(conn) == [] and cl.wip(conn)["books_open"] == 1
+    assert cl.current_quarter() in row["quarters"]        # not left behind in an old quarter
+
+
+def test_finishing_or_dropping_ends_a_hold(conn):
+    iid = cl.add_book(conn, "lt-1", "2026-Q4")
+    for end in (lambda: cl.set_status(conn, iid, "done"), lambda: cl.drop(conn, iid, "iets-urgenter")):
+        cl.set_status(conn, iid, "todo")
+        cl.hold(conn, iid)
+        end()
+        assert cl.get(conn, iid)["on_hold_since"] is None
+    with pytest.raises(ValueError):
+        cl.hold(conn, iid)                                # off the list
+    article, _ = cl.add_item(conn, "rw-2", "article", "2026-Q4")
+    with pytest.raises(ValueError):
+        cl.hold(conn, article)                            # books only
+
+
+def test_librarything_import_leaves_a_hold_alone(conn):
+    from consume_selection.librarything import start_reading
+    iid = cl.add_book(conn, "lt-1", "2026-Q4")
+    cl.hold(conn, iid)
+    start_reading(conn, "lt-1")
+    assert cl.get(conn, iid)["on_hold_since"]
+
+
+def test_unfinished_books_are_findable_and_lapsed_wishes_are_not():
+    from consume_selection.librarything import KNOWN, classify
+    for c in ("Not finished (yet)", "On hold", "G8"):
+        assert classify([c]) == "owned" and c in KNOWN
+    assert classify(["Read", "G8"]) == "read"
+    assert classify(["Wishlist_vervallen"]) == "ignored" and "Wishlist_vervallen" in KNOWN

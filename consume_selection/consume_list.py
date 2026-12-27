@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS consume_items (
     pages_total      INTEGER,            -- books: from the catalogue, editable
     page_current     INTEGER,            -- books: the page he is on
     deadline         TEXT,               -- work: the day it must be read (YYYY-MM-DD)
+    on_hold_since    TEXT,               -- books: paused on this day, NULL = not on hold
     -- articles: can he follow it by ear (Reader's text-to-speech) or must he see it?
     by_ear           INTEGER CHECK (by_ear IN (0, 1)),   -- 1 listen, 0 read, NULL not judged
     by_ear_why       TEXT,               -- one line, Dutch
@@ -193,6 +194,10 @@ ADDED_COLUMNS = {
     "by_ear": "INTEGER CHECK (by_ear IN (0, 1))",
     "by_ear_why": "TEXT",
     "by_ear_by": "TEXT CHECK (by_ear_by IN ('rules','model','jelle'))",
+    # 2026-12-27, Jelle: a book waits while another must be finished first (G8, the
+    # ds. Dekker kring). Not a status: it is still todo or doing underneath, so
+    # whatever asks "is it on the list" needs no change.
+    "on_hold_since": "TEXT",
 }
 EAR_BY = ("rules", "model", "jelle")
 
@@ -275,6 +280,10 @@ def shift_quarter(q: str, n: int) -> str:
 # --- reading ---------------------------------------------------------------
 
 _IN_QUARTER = "EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = :q)"
+# _OPEN: on the list, on hold or not. _ACTIVE: without the books on hold.
+_OPEN = "status IN ('todo','doing')"
+_ACTIVE = f"({_OPEN} AND on_hold_since IS NULL)"
+_SHOW = {"open": _ACTIVE, "done": "status = 'done'", "dropped": "status = 'dropped'"}
 _ORDER = "ORDER BY rang IS NULL, rang, date_added, id"
 
 
@@ -282,42 +291,40 @@ def list_items(conn, quarter: str, media: str, show: str = "open",
                by_ear: bool = False) -> list[sqlite3.Row]:
     """The items of one quarter and one medium. `show` is open | done | dropped.
     Work reading has a deadline instead of a quarter: all of it, soonest first.
-    `by_ear` keeps only what he can listen to."""
-    statuses = {"open": ("todo", "doing"), "done": ("done",), "dropped": ("dropped",)}[show]
-    marks = ",".join("?" * len(statuses))
+    `by_ear` keeps only what he can listen to. Open leaves out books on hold
+    (see `on_hold`)."""
+    where = _SHOW[show]
     if media == "work":
         return conn.execute(f"SELECT * FROM consume_items WHERE media_type = 'work' "
-                            f"AND status IN ({marks}) ORDER BY deadline, id", statuses).fetchall()
+                            f"AND {where} ORDER BY deadline, id").fetchall()
     if media == "prive":
         # Deadline items, like work, regardless of quarter and soonest first;
         # Hoggle's documents by quarter, after them.
         return conn.execute(
-            f"SELECT * FROM consume_items WHERE {_IS_PRIVE} AND status IN ({marks}) "
+            f"SELECT * FROM consume_items WHERE {_IS_PRIVE} AND {where} "
             f"AND (deadline IS NOT NULL OR EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?)) "
             "ORDER BY deadline IS NULL, deadline, rang IS NULL, rang, date_added, id",
-            (*statuses, quarter)).fetchall()
+            (quarter,)).fetchall()
     ear = "AND by_ear = 1 " if by_ear else ""
-    sql = (f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND status IN ({marks}) "
+    sql = (f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND {where} "
            f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) {ear}{_ORDER}")
-    return conn.execute(sql, (*statuses, quarter)).fetchall()
+    return conn.execute(sql, (quarter,)).fetchall()
 
 
 def counts(conn, quarter: str, show: str = "open") -> dict[str, int]:
     """Items per tab for one quarter, for the tab labels."""
-    statuses = {"open": ("todo", "doing"), "done": ("done",), "dropped": ("dropped",)}[show]
-    marks = ",".join("?" * len(statuses))
+    where = _SHOW[show]
     rows = conn.execute(
         f"SELECT CASE WHEN {_IS_PRIVE} THEN 'prive' ELSE media_type END AS tab, count(*) "
-        f"FROM consume_items WHERE status IN ({marks}) AND deadline IS NULL "
+        f"FROM consume_items WHERE {where} AND deadline IS NULL "
         f"AND EXISTS (SELECT 1 FROM json_each(quarters) WHERE value = ?) GROUP BY tab",
-        (*statuses, quarter)).fetchall()
+        (quarter,)).fetchall()
     out = dict.fromkeys(TABS, 0)
     out.update({m: n for m, n in rows})
     out["work"] = conn.execute(f"SELECT count(*) FROM consume_items WHERE media_type = 'work' "
-                               f"AND status IN ({marks})", statuses).fetchone()[0]
+                               f"AND {where}").fetchone()[0]
     out["prive"] += conn.execute(f"SELECT count(*) FROM consume_items WHERE media_type <> 'work' "
-                                 f"AND deadline IS NOT NULL AND status IN ({marks})",
-                                 statuses).fetchone()[0]
+                                 f"AND deadline IS NOT NULL AND {where}").fetchone()[0]
     return out
 
 
@@ -329,19 +336,26 @@ def stale_open(conn, quarter: str, media: str, by_ear: bool = False) -> list[sql
     ear = "AND by_ear = 1 " if by_ear else ""
     # An item with a deadline runs on that date, not on quarters (work and prive).
     return conn.execute(
-        f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND status IN ('todo','doing') "
+        f"SELECT * FROM consume_items WHERE {_tab_where(media)} AND {_ACTIVE} "
         f"AND deadline IS NULL AND NOT {_IN_QUARTER} {ear}{_ORDER}", {"q": quarter}).fetchall()
+
+
+def on_hold(conn) -> list[sqlite3.Row]:
+    """The books on hold, whatever their quarter, longest waiting first."""
+    return conn.execute(f"SELECT * FROM consume_items WHERE {_OPEN} AND on_hold_since IS NOT NULL "
+                        "ORDER BY on_hold_since, id").fetchall()
 
 
 def wip(conn, today: _dt.date | None = None) -> dict:
     """Open items against the cap. A signal, not a gate. The cap counts every
     open item except books, work and the Prive tab (Hoggle's documents, deadline items); `this_quarter` says
-    how many are on the current quarter. Books are counted against their own BOOK_CAP; work reading
+    how many are on the current quarter. Books are counted against their own BOOK_CAP,
+    without those on hold (Jelle, 2026-12-27); work reading
     by its deadlines (`work_late`, `work_soon`)."""
     today = today or _dt.date.today()
     cutoff = (today - _dt.timedelta(days=WIP_WINDOW_DAYS)).isoformat()
     capped = _CAPPED
-    open_ = f"status IN ('todo','doing') AND {capped}"
+    open_ = f"{_OPEN} AND {capped}"
     n_open = conn.execute(f"SELECT count(*) FROM consume_items WHERE {open_}").fetchone()[0]
     done = conn.execute(
         f"SELECT count(*) FROM consume_items WHERE status = 'done' AND {capped} "
@@ -349,12 +363,12 @@ def wip(conn, today: _dt.date | None = None) -> dict:
     on_q = conn.execute(f"SELECT count(*) FROM consume_items WHERE {open_} AND {_IN_QUARTER}",
                         {"q": current_quarter(today)}).fetchone()[0]
     books = conn.execute("SELECT count(*) FROM consume_items WHERE media_type = 'book' "
-                         "AND status IN ('todo','doing')").fetchone()[0]
+                         f"AND {_ACTIVE}").fetchone()[0]
     soon = (today + _dt.timedelta(days=WORK_SOON_DAYS)).isoformat()
     late, due_soon = conn.execute(
         "SELECT count(*) FILTER (WHERE deadline < :t), "
         "       count(*) FILTER (WHERE deadline >= :t AND deadline <= :s) "
-        "FROM consume_items WHERE media_type = 'work' AND status IN ('todo','doing')",
+        f"FROM consume_items WHERE media_type = 'work' AND {_OPEN}",
         {"t": today.isoformat(), "s": soon}).fetchone()
     cap = max(2 * done, WIP_MIN_CAP)
     return {"open": n_open, "this_quarter": on_q, "cap": cap, "done_in_window": done,
@@ -371,6 +385,8 @@ def get(conn, iid: int) -> sqlite3.Row | None:
 # ValueError on a value outside its enum, so a bad form post changes nothing.
 
 def _update(conn, iid: int, **cols) -> None:
+    if "status" in cols:
+        cols["on_hold_since"] = None  # any status ends a hold
     cols["updated_at"] = _now()
     sets = ", ".join(f"{k} = :{k}" for k in cols)
     cur = conn.execute(f"UPDATE consume_items SET {sets} WHERE id = :id", {**cols, "id": iid})
@@ -412,14 +428,15 @@ def drop(conn, iid: int, code: str, text: str = "") -> None:
 
 
 def carry(conn, iid: int, quarter: str) -> None:
-    """Put an open item on `quarter` too. History is kept: quarters only grow."""
+    """Put an open item on `quarter` too. History is kept: quarters only grow.
+    A book on hold continues with this."""
     row = get(conn, iid)
     if row is None:
         raise ValueError(f"no consume item {iid}")
     quarters = json.loads(row["quarters"] or "[]")
     if quarter not in quarters:
         quarters.append(quarter)
-    _update(conn, iid, quarters=json.dumps(sorted(quarters)))
+    _update(conn, iid, quarters=json.dumps(sorted(quarters)), on_hold_since=None)
 
 
 def set_snipd_url(conn, iid: int, url: str) -> None:
@@ -457,6 +474,14 @@ def set_page(conn, iid: int, page: int) -> None:
     _update(conn, iid, **cols)
 
 
+def hold(conn, iid: int) -> None:
+    """Pause an open book. It keeps its status and bookmark; `carry` continues it."""
+    row = get(conn, iid)
+    if row is None or row["media_type"] != "book" or row["status"] not in ("todo", "doing"):
+        raise ValueError(f"geen open boek {iid}")
+    _update(conn, iid, on_hold_since=row["on_hold_since"] or _today())
+
+
 def set_pages_total(conn, iid: int, pages: int | None) -> None:
     if pages is not None and pages < 1:
         raise ValueError("aantal pagina's moet minstens 1 zijn")
@@ -478,7 +503,7 @@ def search_books(conn, text: str, limit: int = 15) -> list[sqlite3.Row]:
         " WHERE id NOT IN (SELECT id FROM items))"
         " WHERE (title LIKE :t OR author LIKE :t)"
         " AND id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL"
-        "                  AND status IN ('todo','doing'))"
+        f"                  AND {_OPEN})"
         " ORDER BY consumed, title LIMIT :n", {"t": like, "n": limit}).fetchall()
 
 
@@ -616,7 +641,7 @@ def _pickable(conn, media: str, match: str, value: str, limit: int = 15) -> list
         "JOIN item_media m ON m.item_id = i.id "
         f"WHERE m.media = :m AND {match} "
         "AND i.id NOT IN (SELECT item_id FROM consume_items WHERE item_id IS NOT NULL "
-        "                 AND status IN ('todo','doing'))) "
+        f"                 AND {_OPEN})) "
         "ORDER BY consumed, ai_tier IS NULL, ai_tier, title LIMIT :n",
         {"m": media, "t": value, "n": limit}).fetchall()
 

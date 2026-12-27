@@ -39,7 +39,10 @@ a bookmark like a book, and three ways out: Klaar, Deadline verzetten, Laten
 vallen. Every tab shows how many work documents are late or due within a week.
 No cap: the deadline is the control. Of the other four: A book is read in sessions and
 has a bookmark (`p. 30 / 145 · 21%`); books count against their own limit of 5,
-not the item limit. Which catalogue item is a book is decided by the `item_media`
+not the item limit. **On hold** (2026-12-27) pauses a book while another must be
+finished first: it moves to its own section at the bottom of Open, keeps its
+bookmark, and does not count against the 5. "Verder lezen" puts it back, on this
+quarter. Which catalogue item is a book is decided by the `item_media`
 view: LibraryThing, a ToRead EPUB, or a ToRead PDF over 25 pages.
 
 ## Run it on the Mac Mini
